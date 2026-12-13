@@ -8,6 +8,7 @@
 
 退出码：
     0  校验通过，stdout 为可直接交付的单个 markdown 代码块
+       若含 [空洞词] 警告行，会打印在代码块之前，退出码仍为 0
     1  校验失败，stdout 以 VALIDATION_FAILED 开头并逐条列出问题
 """
 
@@ -51,13 +52,11 @@ HOLLOW_PHRASES = (
     "cutting-edge",
 )
 
+# 只拦截明确的留空占位符；TODO、{{变量}}、“（填写邮箱）”等可能本身是任务内容，不拦截。
 PLACEHOLDER_PATTERNS = (
-    re.compile(r"\{\{.*?\}\}", re.S),
-    re.compile(r"\$\{.*?\}", re.S),
-    re.compile(r"\[(?:待填|待补充|填写|TODO|TBD|占位)[^\]]*\]"),
-    re.compile(r"[（(](?:待填|待补充|填写|TODO|TBD|占位|此处填写)[^）)]*[）)]"),
-    re.compile(r"<[^<>\n]{0,16}(?:待填|待补充|占位|TODO|TBD)[^<>\n]{0,16}>"),
-    re.compile(r"\b(?:TODO|TBD|FIXME|XXX)\b"),
+    re.compile(r"\[(?:待填|待补充|占位)[^\]]*\]"),
+    re.compile(r"[（(](?:待填|待补充|占位|此处填写)[^）)]*[）)]"),
+    re.compile(r"<[^<>\n]{0,16}(?:待填|待补充|占位)[^<>\n]{0,16}>"),
 )
 
 
@@ -79,18 +78,29 @@ def iter_strings(node, path="root"):
 
 
 def validate(payload):
-    """返回错误清单；空列表代表校验通过。"""
+    """返回 (errors, warnings)；errors 为空列表代表校验通过。"""
     errors = []
+    warnings = []
 
     if not isinstance(payload, dict):
-        return [
-            "根节点必须是 JSON 对象，且包含 role / workflow_steps / "
-            "guardrails / examples / output_format 五个字段"
-        ]
+        return (
+            [
+                "根节点必须是 JSON 对象，且包含 role / workflow_steps / "
+                "guardrails / examples / output_format 五个字段"
+            ],
+            [],
+        )
 
     for field in REQUIRED_FIELDS:
         if field not in payload:
             errors.append(f"缺少必填字段 `{field}`")
+
+    extra_fields = sorted(set(payload) - set(REQUIRED_FIELDS))
+    if extra_fields:
+        errors.append(
+            "存在多余字段 " + "、".join(f"`{name}`" for name in extra_fields)
+            + "，只允许 role / workflow_steps / guardrails / examples / output_format"
+        )
 
     role = payload.get("role")
     if not is_filled(role):
@@ -136,8 +146,8 @@ def validate(payload):
     for path, text in iter_strings(payload):
         for phrase in HOLLOW_PHRASES:
             if phrase in text:
-                errors.append(
-                    f"[空洞词] {path} 含“{phrase}”，请改写为可验证的具体动作或结构规则"
+                warnings.append(
+                    f"[空洞词] {path} 含“{phrase}”，若非任务内容请改写为可验证的具体动作"
                 )
         for pattern in PLACEHOLDER_PATTERNS:
             match = pattern.search(text)
@@ -146,7 +156,7 @@ def validate(payload):
                     f"[占位符] {path} 含“{match.group(0)}”，请填入真实内容"
                 )
 
-    return errors
+    return errors, warnings
 
 
 def render(payload):
@@ -194,7 +204,7 @@ def read_payload(args):
     if args.file and args.json_text:
         raise ValueError("--file 与 --json 不能同时使用")
     if args.file:
-        with open(args.file, encoding="utf-8") as handle:
+        with open(args.file, encoding="utf-8-sig") as handle:
             return json.load(handle)
     if args.json_text:
         return json.loads(args.json_text)
@@ -223,10 +233,12 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         return fail([f"读取 JSON 失败：{error}"])
 
-    errors = validate(payload)
+    errors, warnings = validate(payload)
     if errors:
         return fail(errors)
 
+    for warning in warnings:
+        print(warning)
     print(render(payload))
     return 0
 
