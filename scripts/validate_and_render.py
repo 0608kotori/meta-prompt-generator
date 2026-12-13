@@ -8,17 +8,22 @@
 
 退出码：
     0  校验通过，stdout 为可直接交付的单个 markdown 代码块
-       若含 [空洞词] 警告行，会打印在代码块之前，退出码仍为 0
+       若有 [空洞词] 警告，写到 stderr，不混入 stdout
     1  校验失败，stdout 以 VALIDATION_FAILED 开头并逐条列出问题
+
+可选参数：
+    --allow-placeholders  任务本身要处理占位符字面时，跳过占位符检查
 """
 
 import argparse
+import io
 import json
 import re
 import sys
 
 REQUIRED_FIELDS = ("role", "workflow_steps", "guardrails", "examples", "output_format")
 MIN_EXAMPLES = 2
+MAX_EXAMPLES = 5
 
 HOLLOW_PHRASES = (
     "尽可能专业",
@@ -53,10 +58,13 @@ HOLLOW_PHRASES = (
 )
 
 # 只拦截明确的留空占位符；TODO、{{变量}}、“（填写邮箱）”等可能本身是任务内容，不拦截。
+# 任务本身要处理这些字面（如“找出文中的占位符”）时，用 --allow-placeholders 放行。
 PLACEHOLDER_PATTERNS = (
-    re.compile(r"\[(?:待填|待补充|占位)[^\]]*\]"),
-    re.compile(r"[（(](?:待填|待补充|占位|此处填写)[^）)]*[）)]"),
+    re.compile(r"[\[【<](?:待填|待补充|占位|请填写|请补填)[^\]】>]*[\]】>]"),
+    re.compile(r"[（(](?:待填|待补充|占位|此处填写|请填写)[^）)]*[）)]"),
     re.compile(r"<[^<>\n]{0,16}(?:待填|待补充|占位)[^<>\n]{0,16}>"),
+    re.compile(r"<[^<>\n]{1,40}\s+name>"),
+    re.compile(r"\[(?:your|the)\s+[^\]\n]{1,30}\]", re.I),
 )
 
 
@@ -77,7 +85,7 @@ def iter_strings(node, path="root"):
             yield from iter_strings(value, f"{path}.{key}")
 
 
-def validate(payload):
+def validate(payload, allow_placeholders=False):
     """返回 (errors, warnings)；errors 为空列表代表校验通过。"""
     errors = []
     warnings = []
@@ -127,6 +135,10 @@ def validate(payload):
         errors.append(
             f"`examples` 仅 {len(examples)} 组，至少需要 {MIN_EXAMPLES} 组少样本示例"
         )
+    elif len(examples) > MAX_EXAMPLES:
+        errors.append(
+            f"`examples` 有 {len(examples)} 组，最多 {MAX_EXAMPLES} 组；请删减或合并同类示例"
+        )
     else:
         for index, example in enumerate(examples):
             if not isinstance(example, dict):
@@ -149,7 +161,7 @@ def validate(payload):
                 warnings.append(
                     f"[空洞词] {path} 含“{phrase}”，若非任务内容请改写为可验证的具体动作"
                 )
-        for pattern in PLACEHOLDER_PATTERNS:
+        for pattern in () if allow_placeholders else PLACEHOLDER_PATTERNS:
             match = pattern.search(text)
             if match:
                 errors.append(
@@ -207,10 +219,10 @@ def read_payload(args):
         with open(args.file, encoding="utf-8-sig") as handle:
             return json.load(handle)
     if args.json_text:
-        return json.loads(args.json_text)
+        return json.loads(args.json_text.lstrip("\ufeff"))
     if sys.stdin.isatty():
         raise ValueError("未收到 JSON：请用 --file、--json 传入，或通过标准输入提供")
-    return json.load(sys.stdin)
+    return json.load(io.StringIO(sys.stdin.read().lstrip("\ufeff")))
 
 
 def fail(errors):
@@ -226,6 +238,11 @@ def main(argv=None):
     )
     parser.add_argument("--file", help="JSON 文件路径")
     parser.add_argument("--json", dest="json_text", help="直接传入 JSON 字符串")
+    parser.add_argument(
+        "--allow-placeholders",
+        action="store_true",
+        help="任务本身要处理占位符字面时使用，跳过占位符检查",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -233,12 +250,12 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         return fail([f"读取 JSON 失败：{error}"])
 
-    errors, warnings = validate(payload)
+    errors, warnings = validate(payload, allow_placeholders=args.allow_placeholders)
     if errors:
         return fail(errors)
 
     for warning in warnings:
-        print(warning)
+        print(warning, file=sys.stderr)
     print(render(payload))
     return 0
 
