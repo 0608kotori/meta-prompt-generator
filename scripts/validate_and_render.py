@@ -16,7 +16,6 @@
 """
 
 import argparse
-import io
 import json
 import re
 import sys
@@ -222,7 +221,7 @@ def read_payload(args):
         return json.loads(args.json_text.lstrip("\ufeff"))
     if sys.stdin.isatty():
         raise ValueError("未收到 JSON：请用 --file、--json 传入，或通过标准输入提供")
-    return json.load(io.StringIO(sys.stdin.read().lstrip("\ufeff")))
+    return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
 
 
 def fail(errors):
@@ -244,6 +243,9 @@ def main(argv=None):
         help="任务本身要处理占位符字面时使用，跳过占位符检查",
     )
     args = parser.parse_args(argv)
+    # 固定输出编码，避免中文 Windows 上按 GBK 写出时遇到无法编码的字符而崩溃
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
     try:
         payload = read_payload(args)
